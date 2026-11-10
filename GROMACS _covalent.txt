@@ -1,0 +1,125 @@
+#!/bin/bash
+# ==============================================================================
+# GROMACS 共价蛋白-配体复合物分子动力学模拟标准流程 (Covalent MD Workflow)
+# ==============================================================================
+# 适用场景：配体与蛋白形成共价键（如 9ctb 样本中的氮丙啶开环）。
+# 核心原理：使用 specbond.dat 配合 grompp 自动缝合断开的拓扑。
+# 环境依赖：GROMACS, ACPYPE, Maestro (用于前期准备)。
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 阶段一：Maestro 准备与导出（图形界面操作）
+# ------------------------------------------------------------------------------
+# 1. 导入对接结果，跑 Protein Preparation Wizard，勾选 "Fill valences" 修复价态。
+# 2. 导出三个文件放入当前目录：
+#    - complex.pdb (蛋白+共价配体)
+#    - ligand.mol2 (单独的开环配体)
+#    - protein_only.pdb (纯受体蛋白)
+
+# ------------------------------------------------------------------------------
+# 阶段二：生成各自的基础力场参数 (Linux 终端)
+# ------------------------------------------------------------------------------
+
+# 1. 处理纯蛋白
+gmx pdb2gmx -f protein_only.pdb -o protein.gro -p topol_protein.top -ff amber99sb-ildn -water tip3p -ignh
+# (注意：终端提示选端基时，输入 0)
+
+# 2. 处理单独的开环配体
+acpype -i ligand.mol2 -b A1AZZ -a gaff -o gmx -n 0 -c gas
+# (如果报错提示奇数电子，根据实际电荷换成 -n -1 或 -n 1)
+
+# ------------------------------------------------------------------------------
+# 阶段三：提取原子类型与准备缝合文件
+# ------------------------------------------------------------------------------
+
+# 1. 剥离配体的 [ atomtypes ] (GROMACS要求必须在主拓扑前定义)
+awk '/^\[ atomtypes \]/{f=1} /^\[ moleculetype \]/{f=0} f' A1AZZ.acpype/A1AZZ_GMX.itp > ligand_atomtypes.itp
+awk '/^\[ atomtypes \]/{f=1} /^\[ moleculetype \]/{f=0} !f' A1AZZ.acpype/A1AZZ_GMX.itp > A1AZZ_GMX.itp
+
+# 2. 配置 specbond.dat (核心机制，自动连键)
+# 语法：残基1 原子1 残基2 原子2 距离阈值(nm) 力场
+echo 'ASP    CG    A1AZZ  C1    0.20    1' > specbond.dat
+
+# ------------------------------------------------------------------------------
+# 阶段四：拼装主拓扑与坐标
+# ------------------------------------------------------------------------------
+
+# 1. 写主拓扑 topo_new.top
+echo '; Include forcefield parameters' > topo_new.top
+echo '#include "amber99sb-ildn.ff/forcefield.itp"' >> topo_new.top
+echo '#include "ligand_atomtypes.itp"' >> topo_new.top
+echo '#include "topol_protein_Protein_chain_C.itp"' >> topo_new.top
+echo '#include "topol_protein_Protein_chain_B.itp"' >> topo_new.top
+echo '#include "A1AZZ_GMX.itp"' >> topo_new.top
+echo '#include "amber99sb-ildn.ff/tip3p.itp"' >> topo_new.top
+echo '#include "amber99sb-ildn.ff/ions.itp"' >> topo_new.top
+echo '[ system ]' >> topo_new.top
+echo 'Covalent Complex' >> topo_new.top
+echo '[ molecules ]' >> topo_new.top
+echo 'Protein_chain_C    1' >> topo_new.top
+echo 'Protein_chain_B    1' >> topo_new.top
+echo 'A1AZZ              1' >> topo_new.top
+
+# 2. 拼接坐标
+tail -n +3 protein.gro | head -n -1 > tmp_prot.txt
+tail -n +3 A1AZZ_GMX.gro | head -n -1 > tmp_lig.txt
+cat tmp_prot.txt tmp_lig.txt > tmp_all.txt
+n_prot=$(wc -l < tmp_prot.txt)
+n_lig=$(wc -l < tmp_lig.txt)
+echo "Complex" > complex_final.gro
+echo "$((n_prot + n_lig))" >> complex_final.gro
+cat tmp_all.txt >> complex_final.gro
+tail -n 1 protein.gro >> complex_final.gro
+rm tmp_prot.txt tmp_lig.txt tmp_all.txt
+
+# ------------------------------------------------------------------------------
+# 阶段五：建盒、加水、加离子与能量最小化 (EM)
+# ------------------------------------------------------------------------------
+
+# 1. 建盒与加水
+gmx editconf -f complex_final.gro -o box.gro -c -d 1.0 -bt cubic
+gmx solvate -cp box.gro -cs spc216.gro -o solv.gro -p topo_new.top
+
+# 2. 加离子
+gmx grompp -f ions.mdp -c solv.gro -p topo_new.top -o ions.tpr -maxwarn 5
+gmx genion -s ions.tpr -o solv_ions.gro -p topo_new.top -pname NA -nname CL -neutral -conc 0.15
+# (终端提示选组时，输入 15 选 SOL)
+
+# 3. 能量最小化 (EM)
+gmx grompp -f em.mdp -c solv_ions.gro -p topo_new.top -o em.tpr -maxwarn 5
+gmx mdrun -deffnm em -nb gpu
+
+# ------------------------------------------------------------------------------
+# 阶段六：NVT 与 NPT 平衡
+# ------------------------------------------------------------------------------
+
+# 1. 借用配套位置限制文件 (防止引用报错)
+cp ~/panras/gmx/eras0015/posre_Protein_chain_B.itp .
+cp ~/panras/gmx/eras0015/posre_Protein_chain_C.itp .
+
+# 2. NVT 平衡
+gmx grompp -f nvt.mdp -c em.gro -r em.gro -p topo_new.top -o nvt.tpr -maxwarn 5
+gmx mdrun -deffnm nvt -nb gpu
+
+# 3. NPT 平衡
+gmx grompp -f npt.mdp -c nvt.gro -t nvt.cpt -r nvt.gro -p topo_new.top -o npt.tpr -maxwarn 5
+gmx mdrun -deffnm npt -nb gpu
+
+# ------------------------------------------------------------------------------
+# 阶段七：生成生产动力学文件并打包
+# ------------------------------------------------------------------------------
+
+# 1. 生成 100 ns 的 tpr
+gmx grompp -f md.mdp -c npt.gro -t npt.cpt -p topo_new.top -o md_cov.tpr -maxwarn 5
+
+# 2. 打包上传服务器所需的文件
+mkdir -p server_cov
+cp md_cov.tpr npt.cpt npt.gro topo_new.top ligand_atomtypes.itp A1AZZ_GMX.itp specbond.dat topol_protein_Protein_chain_B.itp topol_protein_Protein_chain_C.itp posre_Protein_chain_B.itp posre_Protein_chain_C.itp server_cov/
+
+# ==============================================================================
+# ⚠️ 重要避坑指南
+# ==============================================================================
+# 1. -maxwarn 5 是必备的：共价体系通常有大量“原子名不匹配”警告，不加这个会罢工。
+# 2. specbond.dat 是灵魂：距离 < 0.2 nm 时，GROMACS 会自动把两条链缝合。
+# 3. posre 文件必须找齐：缺失位置限制文件会导致 grompp 直接崩溃。
+# 4. 建盒加水后，如果要调整水层厚度，修改 editconf 的 -d 参数 (默认 1.0 nm)。

@@ -1,0 +1,82 @@
+cd ~/panras/gmx/064
+
+# 1. 处理蛋白
+grep -v "HOH\|WAT" 9ax6_only_protein.pdb > clean_protein.pdb
+gmx pdb2gmx -f clean_protein.pdb -o protein_receptor.gro -p topol_receptor.top -ff amber99sb-ildn -water tip3p -ignh
+
+# 2. 处理配体 (注意这里配体文件名是 064_ligand.mol2)
+acpype -i 064_ligand.mol2 -b 064 -a gaff -o gmx -n 0 -c gas
+
+# 提取配体文件
+cp 9ax6.acpype/9ax6_GMX.itp .
+cp 9ax6.acpype/9ax6_GMX.gro .
+
+# 剥离原子类型
+awk '/^\[ atomtypes \]/{f=1} /^\[ moleculetype \]/{f=0} f' 9ax6_GMX.itp > ligand_atomtypes.itp
+awk '/^\[ atomtypes \]/{f=1} /^\[ moleculetype \]/{f=0} !f' 9ax6_GMX.itp > tmp.itp && mv tmp.itp 9ax6_GMX.itp
+
+# 生成主拓扑
+echo '; Include forcefield parameters' > topo_new.top
+echo '#include "amber99sb-ildn.ff/forcefield.itp"' >> topo_new.top
+echo '#include "ligand_atomtypes.itp"' >> topo_new.top
+echo '' >> topo_new.top
+echo '; Include Protein topologies' >> topo_new.top
+echo '#include "topol_receptor_Protein_chain_B.itp"' >> topo_new.top
+echo '#include "topol_receptor_Protein_chain_C.itp"' >> topo_new.top
+echo '' >> topo_new.top
+echo '; Include Ligand topology' >> topo_new.top
+echo '#include "9ax6_GMX.itp"' >> topo_new.top
+echo '' >> topo_new.top
+echo '; Include water topology' >> topo_new.top
+echo '#include "amber99sb-ildn.ff/tip3p.itp"' >> topo_new.top
+echo '' >> topo_new.top
+echo '; Include ions' >> topo_new.top
+echo '#include "amber99sb-ildn.ff/ions.itp"' >> topo_new.top
+echo '' >> topo_new.top
+echo '[ system ]' >> topo_new.top
+echo '9ax6 complex' >> topo_new.top
+echo '' >> topo_new.top
+echo '[ molecules ]' >> topo_new.top
+echo 'Protein_chain_B    1' >> topo_new.top
+echo 'Protein_chain_C    1' >> topo_new.top
+echo '9ax6           1' >> topo_new.top
+
+# 拼坐标
+tail -n +3 protein_receptor.gro | head -n -1 > tmp_prot.txt
+tail -n +3 9ax6_GMX.gro | head -n -1 > tmp_lig.txt
+cat tmp_prot.txt tmp_lig.txt > tmp_all.txt
+n_total=$(( $(wc -l < tmp_prot.txt) + $(wc -l < tmp_lig.txt) ))
+echo "Complex" > complex.gro
+echo "$n_total" >> complex.gro
+cat tmp_all.txt >> complex.gro
+tail -n 1 protein_receptor.gro >> complex.gro
+rm tmp_prot.txt tmp_lig.txt tmp_all.txt
+
+# 拷参数文件并建盒加水
+cp ~/panras/gmx/eras0015/*.mdp .
+gmx editconf -f complex.gro -o box.gro -c -d 1.0 -bt cubic
+gmx solvate -cp box.gro -cs spc216.gro -o solv.gro -p topo_new.top
+gmx grompp -f ions.mdp -c solv.gro -p topo_new.top -o ions.tpr -maxwarn 2
+
+# 加离子（选 15 (SOL)）
+gmx genion -s ions.tpr -o solv_ions.gro -p topo_new.top -pname NA -nname CL -neutral -conc 0.15
+
+# 能量最小化 (EM)
+gmx grompp -f em.mdp -c solv_ions.gro -p topo_new.top -o em.tpr -maxwarn 2
+gmx mdrun -deffnm em -nb gpu
+
+# NVT 平衡
+gmx grompp -f nvt.mdp -c em.gro -r em.gro -p topo_new.top -o nvt.tpr -maxwarn 2
+gmx mdrun -deffnm nvt -nb gpu
+
+# NPT 平衡
+gmx grompp -f npt.mdp -c nvt.gro -t nvt.cpt -r nvt.gro -p topo_new.top -o npt.tpr -maxwarn 2
+gmx mdrun -deffnm npt -nb gpu
+
+# 生成 100 ns 的 tpr
+gmx grompp -f md.mdp -c npt.gro -t npt.cpt -p topo_new.top -o md_100ns.tpr -maxwarn 2
+
+# 打包
+mkdir -p server_9ax6
+cp md_100ns.tpr npt.cpt npt.gro topo_new.top ligand_atomtypes.itp 9ax6_GMX.itp topol_receptor_Protein_chain_B.itp topol_receptor_Protein_chain_C.itp server_9ax6/
+ls -lh server_9ax6/
